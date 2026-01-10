@@ -125,6 +125,10 @@ class WebSocketClient {
     this.asyncInputStream = this.inputStream.QueryInterface(Ci.nsIAsyncInputStream);
     this.asyncInputStream.asyncWait(this, 0, 0, Services.tm.currentThread);
 
+    this.consoleMonitoring = false;
+    this.networkMonitoring = false;
+    this.dialogMonitoring = false;
+
     this._performHandshake();
   }
 
@@ -262,7 +266,7 @@ class WebSocketClient {
       const data = JSON.parse(message);
       console.log("[CamouWS] Received:", data);
 
-      const handler = new ProtocolHandler();
+      const handler = new ProtocolHandler(this);
       handler.handleCommand(data).then(result => {
         this.send({
           id: data.id,
@@ -286,6 +290,196 @@ class WebSocketClient {
         }
       });
     }
+  }
+
+  // ============================================================================
+  // EVENT MONITORING
+  // ============================================================================
+
+  startConsoleMonitoring() {
+    if (this.consoleMonitoring) return;
+
+    this.consoleListener = {
+      observe: (message) => {
+        if (message instanceof Ci.nsIScriptError) {
+          // Filter out chrome errors (focus on content errors only)
+          if (message.category === 'chrome javascript') return;
+
+          let level = 'log';
+          if (message.logLevel === 0) level = 'error';
+          else if (message.logLevel === 1) level = 'warn';
+
+          this.send({
+            method: 'Console.messageAdded',
+            params: {
+              level: level,
+              text: message.errorMessage,
+              url: message.sourceName,
+              line: message.lineNumber,
+              column: message.columnNumber,
+              timestamp: message.timeStamp
+            }
+          });
+        } else if (message instanceof Ci.nsIConsoleMessage) {
+          this.send({
+            method: 'Console.messageAdded',
+            params: {
+              level: 'log',
+              text: message.message,
+              timestamp: Date.now()
+            }
+          });
+        }
+      }
+    };
+
+    Services.console.registerListener(this.consoleListener);
+    this.consoleMonitoring = true;
+  }
+
+  stopConsoleMonitoring() {
+    if (!this.consoleMonitoring) return;
+    if (this.consoleListener) {
+      Services.console.unregisterListener(this.consoleListener);
+      this.consoleListener = null;
+    }
+    this.consoleMonitoring = false;
+  }
+
+  startNetworkMonitoring() {
+    if (this.networkMonitoring) return;
+
+    // Observer for outgoing requests
+    this.requestObserver = {
+      observe: (subject, topic) => {
+        if (!(subject instanceof Ci.nsIHttpChannel)) return;
+        const httpChannel = subject.QueryInterface(Ci.nsIHttpChannel);
+
+        try {
+          const requestId = httpChannel.channelId + '';
+          const url = httpChannel.URI.spec;
+          const method = httpChannel.requestMethod;
+
+          this.send({
+            method: 'Network.requestWillBeSent',
+            params: {
+              requestId: requestId,
+              url: url,
+              method: method,
+              timestamp: Date.now()
+            }
+          });
+        } catch (e) {
+          // Ignore errors for individual requests
+        }
+      }
+    };
+
+    // Observer for incoming responses
+    this.responseObserver = {
+      observe: (subject, topic) => {
+        if (!(subject instanceof Ci.nsIHttpChannel)) return;
+        const httpChannel = subject.QueryInterface(Ci.nsIHttpChannel);
+
+        try {
+          const requestId = httpChannel.channelId + '';
+          const url = httpChannel.URI.spec;
+          const status = httpChannel.responseStatus;
+          const statusText = httpChannel.responseStatusText;
+
+          this.send({
+            method: 'Network.responseReceived',
+            params: {
+              requestId: requestId,
+              url: url,
+              status: status,
+              statusText: statusText,
+              timestamp: Date.now()
+            }
+          });
+        } catch (e) {
+          // Ignore errors for individual responses
+        }
+      }
+    };
+
+    Services.obs.addObserver(this.requestObserver, 'http-on-modify-request');
+    Services.obs.addObserver(this.responseObserver, 'http-on-examine-response');
+    this.networkMonitoring = true;
+  }
+
+  stopNetworkMonitoring() {
+    if (!this.networkMonitoring) return;
+    if (this.requestObserver) {
+      Services.obs.removeObserver(this.requestObserver, 'http-on-modify-request');
+      this.requestObserver = null;
+    }
+    if (this.responseObserver) {
+      Services.obs.removeObserver(this.responseObserver, 'http-on-examine-response');
+      this.responseObserver = null;
+    }
+    this.networkMonitoring = false;
+  }
+
+  startDialogMonitoring() {
+    if (this.dialogMonitoring) return;
+
+    this.dialogObserver = {
+      observe: (subject, topic) => {
+        // Delay slightly to let dialog fully initialize
+        Services.tm.dispatchToMainThread(() => {
+          try {
+            const windowMediator = Cc["@mozilla.org/appshell/window-mediator;1"]
+              .getService(Ci.nsIWindowMediator);
+            const window = windowMediator.getMostRecentWindow("navigator:browser");
+            if (!window) return;
+
+            const browser = window.gBrowser.selectedBrowser;
+            const dialogBox = browser.tabDialogBox;
+            if (!dialogBox) return;
+
+            const manager = dialogBox.getContentDialogManager();
+            const dialogs = manager.dialogs;
+            if (dialogs.length === 0) return;
+
+            const dialog = dialogs[0];
+            const dialogWindow = dialog.frameContentWindow;
+            if (!dialogWindow || !dialogWindow.Dialog) return;
+
+            const prompt = dialogWindow.Dialog;
+            const args = prompt.args;
+
+            let dialogType = 'alert';
+            if (args.promptType === 'confirmEx') dialogType = 'confirm';
+            else if (args.promptType === 'prompt') dialogType = 'prompt';
+
+            this.send({
+              method: 'Page.dialogOpened',
+              params: {
+                type: dialogType,
+                message: args.text || '',
+                defaultValue: args.value || '',
+                timestamp: Date.now()
+              }
+            });
+          } catch (e) {
+            console.error('[CamouWS] Dialog monitoring error:', e);
+          }
+        });
+      }
+    };
+
+    Services.obs.addObserver(this.dialogObserver, 'common-dialog-loaded');
+    this.dialogMonitoring = true;
+  }
+
+  stopDialogMonitoring() {
+    if (!this.dialogMonitoring) return;
+    if (this.dialogObserver) {
+      Services.obs.removeObserver(this.dialogObserver, 'common-dialog-loaded');
+      this.dialogObserver = null;
+    }
+    this.dialogMonitoring = false;
   }
 
   send(data) {
@@ -315,6 +509,12 @@ class WebSocketClient {
 
   close() {
     try {
+      // Clean up all observers
+      this.stopConsoleMonitoring();
+      this.stopNetworkMonitoring();
+      this.stopDialogMonitoring();
+
+      // Close streams
       this.inputStream.close();
       this.outputStream.close();
       this.transport.close(0);
@@ -329,16 +529,22 @@ class WebSocketClient {
  * Protocol Command Handler
  */
 class ProtocolHandler {
+  constructor(client) {
+    this.client = client;
+  }
+
   async handleCommand(cmd) {
     const method = cmd.method;
     const params = cmd.params || {};
 
     switch (method) {
+      // Browser commands
       case 'Browser.getVersion':
         return this._getVersion();
 
+      // Page commands
       case 'Page.navigate':
-        return this._navigate(params.url);
+        return this._navigate(params.url, params.waitUntil);
 
       case 'Page.evaluate':
         return this._evaluate(params.expression);
@@ -349,8 +555,14 @@ class ProtocolHandler {
       case 'Page.getURL':
         return this._getURL();
 
+      case 'Page.getContent':
+        return this._getContent();
+
       case 'Page.querySelector':
         return this._querySelector(params.selector);
+
+      case 'Page.waitForSelector':
+        return this._waitForSelector(params.selector, params.timeout);
 
       case 'Page.click':
         return this._click(params.selector);
@@ -360,6 +572,46 @@ class ProtocolHandler {
 
       case 'Page.screenshot':
         return this._screenshot();
+
+      // Cookie commands
+      case 'Page.getCookies':
+        return this._getCookies();
+
+      case 'Page.setCookies':
+        return this._setCookies(params.cookies);
+
+      case 'Page.clearCookies':
+        return this._clearCookies();
+
+      // Dialog commands
+      case 'Page.handleDialog':
+        return this._handleDialog(params.accept, params.promptText);
+
+      // Recording commands
+      case 'Page.startRecording':
+        return this._startRecording(params.fps);
+
+      case 'Page.stopRecording':
+        return this._stopRecording();
+
+      // Monitoring commands
+      case 'Console.enable':
+        return this._enableConsole();
+
+      case 'Console.disable':
+        return this._disableConsole();
+
+      case 'Network.enable':
+        return this._enableNetwork();
+
+      case 'Network.disable':
+        return this._disableNetwork();
+
+      case 'Page.enableDialogMonitoring':
+        return this._enableDialogMonitoring();
+
+      case 'Page.disableDialogMonitoring':
+        return this._disableDialogMonitoring();
 
       default:
         throw new Error(`Unknown method: ${method}`);
@@ -514,5 +766,344 @@ class ProtocolHandler {
 
     const dataUrl = canvas.toDataURL("image/png");
     return { screenshot: dataUrl };
+  }
+
+  // ============================================================================
+  // NEW FEATURES - Phase 1
+  // ============================================================================
+
+  /**
+   * Get page HTML and text content
+   */
+  _getContent() {
+    const browser = this._getCurrentBrowser();
+    const window = browser.contentWindow;
+    const document = window.document;
+
+    return {
+      html: document.documentElement.outerHTML,
+      text: document.body ? document.body.innerText : ''
+    };
+  }
+
+  /**
+   * Wait for selector to appear (with timeout)
+   */
+  async _waitForSelector(selector, timeout = 30000) {
+    const browser = this._getCurrentBrowser();
+    const window = browser.contentWindow;
+    const startTime = Date.now();
+
+    while (Date.now() - startTime < timeout) {
+      const element = window.document.querySelector(selector);
+      if (element) {
+        return {
+          found: true,
+          tagName: element.tagName,
+          textContent: element.textContent.substring(0, 1000)
+        };
+      }
+      // Wait 100ms before checking again
+      await new Promise(resolve => Services.tm.dispatchToMainThread(() => {
+        Services.tm.currentThread.dispatch(() => resolve(), Ci.nsIThread.DISPATCH_NORMAL);
+      }));
+      await new Promise(resolve => {
+        const timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+        timer.initWithCallback(() => resolve(), 100, Ci.nsITimer.TYPE_ONE_SHOT);
+      });
+    }
+    throw new Error(`Timeout waiting for selector: ${selector}`);
+  }
+
+  // ============================================================================
+  // COOKIE MANAGEMENT
+  // ============================================================================
+
+  /**
+   * Get all cookies
+   */
+  _getCookies() {
+    const cookies = [];
+    const cookieEnumerator = Services.cookies.cookies;
+
+    for (const cookie of cookieEnumerator) {
+      cookies.push({
+        name: cookie.name,
+        value: cookie.value,
+        domain: cookie.host,
+        path: cookie.path,
+        expires: cookie.isSession ? -1 : cookie.expiry,
+        size: cookie.name.length + cookie.value.length,
+        httpOnly: cookie.isHttpOnly,
+        secure: cookie.isSecure,
+        session: cookie.isSession,
+        sameSite: this._sameSiteToString(cookie.sameSite)
+      });
+    }
+
+    return { cookies };
+  }
+
+  _sameSiteToString(sameSite) {
+    // nsICookie.SAMESITE_* constants
+    switch (sameSite) {
+      case 0: return 'None';
+      case 1: return 'Lax';
+      case 2: return 'Strict';
+      default: return 'None';
+    }
+  }
+
+  _sameSiteFromString(sameSite) {
+    switch (sameSite) {
+      case 'Strict': return 2;
+      case 'Lax': return 1;
+      case 'None':
+      default: return 0;
+    }
+  }
+
+  /**
+   * Set cookies
+   */
+  _setCookies(cookies) {
+    if (!Array.isArray(cookies)) {
+      throw new Error('cookies must be an array');
+    }
+
+    for (const cookie of cookies) {
+      const {
+        name,
+        value,
+        domain,
+        path = '/',
+        expires,
+        httpOnly = false,
+        secure = false,
+        sameSite = 'None'
+      } = cookie;
+
+      if (!name || value === undefined || !domain) {
+        throw new Error('Cookie must have name, value, and domain');
+      }
+
+      // Calculate expiry time
+      let expiryTime;
+      if (expires === undefined || expires === -1) {
+        // Session cookie
+        expiryTime = Number.MAX_SAFE_INTEGER;
+      } else if (expires === 0) {
+        // Expired cookie (delete it)
+        Services.cookies.remove(domain, name, path, {});
+        continue;
+      } else {
+        expiryTime = expires;
+      }
+
+      // Add the cookie
+      Services.cookies.add(
+        domain,
+        path,
+        name,
+        value,
+        secure,
+        httpOnly,
+        expires === -1, // isSession
+        expiryTime,
+        {}, // originAttributes
+        this._sameSiteFromString(sameSite),
+        Ci.nsICookie.SCHEME_UNSET
+      );
+    }
+
+    return { success: true };
+  }
+
+  /**
+   * Clear all cookies
+   */
+  _clearCookies() {
+    Services.cookies.removeAll();
+    return { success: true };
+  }
+
+  // ============================================================================
+  // DIALOG HANDLING
+  // ============================================================================
+
+  /**
+   * Handle currently open dialog (alert/confirm/prompt)
+   */
+  _handleDialog(accept, promptText) {
+    const browser = this._getCurrentBrowser();
+    const window = this._getCurrentWindow();
+
+    // Get dialog manager
+    const dialogBox = browser.tabDialogBox;
+    if (!dialogBox) {
+      throw new Error('No dialog box found');
+    }
+
+    const manager = dialogBox.getContentDialogManager();
+    const dialogs = manager.dialogs;
+
+    if (dialogs.length === 0) {
+      throw new Error('No dialog is currently open');
+    }
+
+    // Handle the first dialog
+    const dialog = dialogs[0];
+    const dialogWindow = dialog.frameContentWindow;
+
+    if (!dialogWindow || !dialogWindow.Dialog) {
+      throw new Error('Cannot access dialog');
+    }
+
+    const prompt = dialogWindow.Dialog;
+
+    // Set prompt text if it's a prompt dialog
+    if (promptText !== undefined && prompt.ui.loginTextbox) {
+      prompt.ui.loginTextbox.value = promptText;
+    }
+
+    // Click accept or cancel button
+    if (accept) {
+      // button0 is typically OK/Accept
+      prompt.ui.button0.click();
+    } else {
+      // button1 is typically Cancel
+      prompt.ui.button1.click();
+    }
+
+    return { success: true };
+  }
+
+  // ============================================================================
+  // VIDEO RECORDING (Canvas-based, simple implementation)
+  // ============================================================================
+
+  /**
+   * Start recording video (captures frames via canvas)
+   */
+  _startRecording(fps = 25) {
+    if (this.recordingTimer) {
+      throw new Error('Recording already in progress');
+    }
+
+    this.recordingFrames = [];
+    this.recordingFps = fps;
+    const interval = Math.floor(1000 / fps);
+
+    const browser = this._getCurrentBrowser();
+    const window = browser.contentWindow;
+
+    // Capture frame function
+    const captureFrame = () => {
+      try {
+        const canvas = window.document.createElementNS("http://www.w3.org/1999/xhtml", "canvas");
+        const context = canvas.getContext("2d");
+        const width = window.innerWidth;
+        const height = window.innerHeight;
+
+        canvas.width = width;
+        canvas.height = height;
+        context.drawWindow(window, 0, 0, width, height, "rgb(255,255,255)");
+
+        // Store frame as data URL
+        this.recordingFrames.push({
+          timestamp: Date.now(),
+          data: canvas.toDataURL("image/jpeg", 0.8) // Use JPEG for smaller size
+        });
+
+        // Limit to 1000 frames to prevent memory issues
+        if (this.recordingFrames.length > 1000) {
+          this.recordingFrames.shift();
+        }
+      } catch (e) {
+        console.error('[CamouWS] Frame capture error:', e);
+      }
+    };
+
+    // Create timer for frame capture
+    this.recordingTimer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+    this.recordingTimer.initWithCallback(
+      captureFrame,
+      interval,
+      Ci.nsITimer.TYPE_REPEATING_SLACK
+    );
+
+    return {
+      success: true,
+      fps: fps,
+      message: 'Recording started. Use Page.stopRecording to get frames.'
+    };
+  }
+
+  /**
+   * Stop recording and return captured frames
+   */
+  _stopRecording() {
+    if (!this.recordingTimer) {
+      throw new Error('No recording in progress');
+    }
+
+    // Stop the timer
+    this.recordingTimer.cancel();
+    this.recordingTimer = null;
+
+    const frames = this.recordingFrames;
+    const fps = this.recordingFps;
+
+    // Clear recording data
+    this.recordingFrames = [];
+    this.recordingFps = null;
+
+    return {
+      success: true,
+      frameCount: frames.length,
+      fps: fps,
+      frames: frames,
+      duration: frames.length / fps
+    };
+  }
+
+  _getCurrentWindow() {
+    const windowMediator = Cc["@mozilla.org/appshell/window-mediator;1"]
+      .getService(Ci.nsIWindowMediator);
+    return windowMediator.getMostRecentWindow("navigator:browser");
+  }
+
+  // ============================================================================
+  // MONITORING ENABLE/DISABLE
+  // ============================================================================
+
+  _enableConsole() {
+    this.client.startConsoleMonitoring();
+    return { success: true, message: 'Console monitoring enabled. Listen for Console.messageAdded events.' };
+  }
+
+  _disableConsole() {
+    this.client.stopConsoleMonitoring();
+    return { success: true };
+  }
+
+  _enableNetwork() {
+    this.client.startNetworkMonitoring();
+    return { success: true, message: 'Network monitoring enabled. Listen for Network.requestWillBeSent and Network.responseReceived events.' };
+  }
+
+  _disableNetwork() {
+    this.client.stopNetworkMonitoring();
+    return { success: true };
+  }
+
+  _enableDialogMonitoring() {
+    this.client.startDialogMonitoring();
+    return { success: true, message: 'Dialog monitoring enabled. Listen for Page.dialogOpened events.' };
+  }
+
+  _disableDialogMonitoring() {
+    this.client.stopDialogMonitoring();
+    return { success: true };
   }
 }
